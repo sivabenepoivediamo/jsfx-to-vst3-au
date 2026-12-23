@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds one VST3 per .jsfx file in the repo: the ysfx engine with that script embedded."""
+"""Builds one VST3 (plus an Audio Unit on macOS) per .jsfx file: the ysfx engine with that script embedded."""
 import hashlib, os, pathlib, platform, re, shutil, string, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -119,7 +119,14 @@ def describe(script):
     # audio inputs (or an @sample section with no pins declared) make it an effect, otherwise an instrument
     pins = re.findall(r"^in_pin:\s*(.*?)\s*$", text, re.M)
     is_fx = pins != ["none"] if pins else bool(re.search(r"^@sample", text, re.M))
-    return name, author, code, is_fx
+    # an AU effect only receives MIDI if it is declared as a "music effect"
+    if not is_fx:
+        au_type = "kAudioUnitType_MusicDevice"
+    elif re.search(r"\bmidirecv", text):
+        au_type = "kAudioUnitType_MusicEffect"
+    else:
+        au_type = "kAudioUnitType_Effect"
+    return name, author, code, is_fx, au_type
 
 def fetch_engine():
     if (SRC / "CMakeLists.txt").exists():
@@ -129,10 +136,10 @@ def fetch_engine():
     run("git", "checkout", "-q", "FETCH_HEAD", cwd=SRC)
     run("git", "submodule", "update", "-q", "--init", "--recursive", "--depth", "1", cwd=SRC)
 
-def patch(name, author, code, is_fx):
+def patch(name, author, code, is_fx, au_type):
     run("git", "checkout", "-q", "--", ".", cwd=SRC)   # undo the previous script's patch
 
-    # ---- plugin identity, VST3 only, embed the script ----
+    # ---- plugin identity, VST3 and AU only, embed the script ----
     f = SRC / "cmake.plugin.txt"
     t = f.read_text(encoding="utf-8")
     a, b = t.index("    clap_juce_extensions_plugin("), t.index("endfunction()")
@@ -146,7 +153,8 @@ def patch(name, author, code, is_fx):
     sub(f, 'JUCE_DESCRIPTION "Host for JSFX plugins"', f'JUCE_DESCRIPTION "{name} (JSFX)"')
     sub(f, 'COMPANY_NAME "Jean Pierre Cimalando / Joep Vanlier"', f'COMPANY_NAME "{author}"')
     sub(f, 'BUNDLE_ID "Jean_Pierre_Cimalando__Joep_Vanlier"', f'BUNDLE_ID "com.jsfx.{code}"')
-    sub(f, "FORMATS VST3 AU", "FORMATS VST3")
+    # JUCE ignores the AU format on Windows and Linux
+    sub(f, 'AU_MAIN_TYPE "kAudioUnitType_Effect"', f'AU_MAIN_TYPE "{au_type}"')
     sub(f, 'VST3_CATEGORIES "${CATEGORY}"',
         'VST3_CATEGORIES "Fx"' if is_fx else 'VST3_CATEGORIES "Instrument" "Tools"')
     marker = "    target_compile_definitions(\"${target_name}\"\n    PUBLIC"
@@ -200,20 +208,25 @@ def patch(name, author, code, is_fx):
            "viewed->setSize(centerArea.getWidth(), static_cast<YsfxParametersPanel *>(viewed)->getRecommendedHeight(centerArea.getHeight()));")
 
 def build(script):
-    name, author, code, is_fx = describe(script)
-    patch(name, author, code, is_fx)
+    name, author, code, is_fx, au_type = describe(script)
+    patch(name, author, code, is_fx, au_type)
     shutil.copyfile(script, SRC / "script.jsfx")
     config = ["-DCMAKE_BUILD_TYPE=Release", "-DYSFX_PLUGIN_COPY=OFF", "-DYSFX_STATIC_CRT=ON"]
     if platform.system() == "Darwin":
         config += ["-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=10.13"]
     run("cmake", "-S", SRC, "-B", SRC / "build", *config)
-    target = "ysfx_plugin_VST3" if is_fx else "ysfx_plugin_instrument_VST3"
-    run("cmake", "--build", SRC / "build", "--config", "Release", "--target", target,
-        "--parallel", os.cpu_count() or 2)
-    bundles = [p for p in (SRC / "build").rglob(f"{name}.vst3") if p.is_dir()]
-    if not bundles:
-        raise RuntimeError(f"build finished but {name}.vst3 was not found")
-    shutil.copytree(bundles[0], OUT / f"{name}.vst3", symlinks=True)
+    target = "ysfx_plugin" if is_fx else "ysfx_plugin_instrument"
+    formats = [("VST3", "vst3")]
+    if platform.system() == "Darwin":
+        formats.append(("AU", "component"))
+    # one format at a time, so a failing AU build still leaves you the VST3
+    for fmt, extension in formats:
+        run("cmake", "--build", SRC / "build", "--config", "Release", "--target", f"{target}_{fmt}",
+            "--parallel", os.cpu_count() or 2)
+        bundles = [p for p in (SRC / "build").rglob(f"{name}.{extension}") if p.is_dir()]
+        if not bundles:
+            raise RuntimeError(f"build finished but {name}.{extension} was not found")
+        shutil.copytree(bundles[0], OUT / f"{name}.{extension}", symlinks=True)
 
 def main():
     scripts = find_scripts()
