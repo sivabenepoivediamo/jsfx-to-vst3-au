@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - { os: windows-2022, label: Windows }
-          - { os: macos-latest, label: macOS }
+          - { os: macos-15, label: macOS }
           - { os: ubuntu-22.04, label: Linux }
     runs-on: ${{ matrix.os }}
     steps:
