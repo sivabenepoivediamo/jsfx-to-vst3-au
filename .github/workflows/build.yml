@@ -1,4 +1,4 @@
-name: Build VST3s
+name: Build plugins
 on:
   push:
     paths: ['**.jsfx', '**.JSFX', 'build.py', '.github/workflows/build.yml']
@@ -35,6 +35,28 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libsndfile1-dev libfreetype-dev libfontconfig-dev
           libgl-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxss-dev
       - run: python build.py
+      # informational: runs Apple's validator on each Audio Unit, without blocking the release
+      - name: Validate Audio Units
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          shopt -s nullglob
+          components="$HOME/Library/Audio/Plug-Ins/Components"
+          mkdir -p "$components"
+          for bundle in dist/*.component; do cp -R "$bundle" "$components/"; done
+          killall -9 AudioComponentRegistrar || true
+          sleep 5
+          status=0
+          for bundle in dist/*.component; do
+            plist="$bundle/Contents/Info.plist"
+            read_key() { /usr/libexec/PlistBuddy -c "Print :AudioComponents:0:$1" "$plist"; }
+            auval -v "$(read_key type)" "$(read_key subtype)" "$(read_key manufacturer)" || {
+              echo "::warning::auval failed for $(basename "$bundle")"
+              status=1
+            }
+          done
+          exit $status
       # tar keeps the executable bits that artifacts would otherwise drop
       - if: ${{ !cancelled() }}
         shell: bash
@@ -71,7 +93,7 @@ jobs:
             mkdir -p "unpacked/$os"
             tar -xzf "$package" -C "unpacked/$os"
             # -y keeps symlinks (macOS bundles), and zip stores the executable bits
-            (cd "unpacked/$os" && zip -qry "$GITHUB_WORKSPACE/release/JSFX-VST3-$os.zip" .)
+            (cd "unpacked/$os" && zip -qry "$GITHUB_WORKSPACE/release/JSFX-Plugins-$os.zip" .)
             for bundle in "unpacked/$os"/*.vst3; do
               names+="$(basename "$bundle" .vst3)"$'\n'
             done
@@ -98,6 +120,8 @@ jobs:
             echo "Plugins: ${plugins:-none}"
             echo
             echo "Download the zip for your OS and copy the .vst3 folders to your VST3 folder (see the README)."
+            echo "On macOS, Audio Units (.component) go in ~/Library/Audio/Plug-Ins/Components."
+            echo "The builds are not notarized. If macOS blocks one, run: xattr -dr com.apple.quarantine <path to plugin>"
           } > notes.md
 
           gh release create "$tag" release/*.zip --target "$GITHUB_SHA" --title "$title" --notes-file notes.md
